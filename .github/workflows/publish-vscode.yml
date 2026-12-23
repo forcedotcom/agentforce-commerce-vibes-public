@@ -4,12 +4,17 @@ name: Publish to VS Code Marketplace
 # after a release PR is merged and human-approved. This is the FOURTH and FINAL verification gate —
 # re-verifies SLSA attestation and marker SHA256 before calling vsce publish.
 
-run-name: ${{ github.event_name == 'repository_dispatch' && format('Preview {0}', github.event.client_payload.request) || github.workflow }}
+run-name: ${{ inputs.verify-oidc && 'Verify OIDC only (vscode)' || github.event_name == 'repository_dispatch' && format('Preview {0}', github.event.client_payload.request) || github.workflow }}
 on:
   repository_dispatch:
     types: [commerce-preview-vscode]
   workflow_dispatch:
     inputs:
+      verify-oidc:
+        description: 'Verify OIDC only on main. Issues a temporary credential without publishing. Overrides tag and dry-run.'
+        type: boolean
+        required: false
+        default: false
       tag:
         description: 'Release tag to publish (e.g. v4.1.0). Leave empty to use the latest release.'
         required: false
@@ -31,6 +36,26 @@ permissions:
   contents: read
 
 jobs:
+  verify-oidc:
+    name: Verify trusted publishing without uploading
+    if: github.event_name == 'workflow_dispatch' && inputs.verify-oidc
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Require the publisher repository and main branch
+        run: |
+          test "$GITHUB_REPOSITORY" = forcedotcom/agentforce-commerce-vibes-public
+          test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Exchange OIDC token and discard credential
+        run: python3 -IB .github/scripts/verify_oidc.py vscode
+
   preview:
     name: Publish verified Preview
     if: >-
@@ -84,7 +109,7 @@ jobs:
         run: python3 .github/scripts/check-registry.py vscode after "$STABLE" "$TAG"
 
   publish:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && !inputs.verify-oidc
     name: Publish VSIX to VS Code Marketplace (${{ matrix.target }})
     runs-on: ubuntu-latest
     environment: publish # Manual approval gate
