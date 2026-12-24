@@ -1,6 +1,6 @@
 # Branch-only diagnostic. Do not merge this replacement into main.
 name: Publish to VS Code Marketplace
-run-name: Verify PAT only (vscode)
+run-name: Verify PAT role only (vscode)
 on:
   workflow_dispatch:
     inputs:
@@ -28,9 +28,9 @@ jobs:
     environment: publish
     permissions: {}
     steps:
-      - name: Install VSCE before receiving the credential
-        run: npm install --prefix "$RUNNER_TEMP/pat-check" --ignore-scripts --no-audit --no-fund --no-save @vscode/vsce@4.1.1
-      - name: Check publisher access only
+      - name: Install the Azure DevOps client before receiving the credential
+        run: npm install --prefix "$RUNNER_TEMP/pat-check" --ignore-scripts --no-audit --no-fund --no-save azure-devops-node-api@12.5.0
+      - name: Check current publisher role only
         env:
           VSCE_PAT: ${{ secrets.VSCE_PERSONAL_ACCESS_TOKEN }}
         run: |
@@ -38,9 +38,31 @@ jobs:
             echo "::error::Marketplace PAT is unavailable."
             exit 1
           fi
-          # Suppress raw CLI errors and disable interactive login.
-          if ! "$RUNNER_TEMP/pat-check/node_modules/.bin/vsce" verify-pat salesforce </dev/null >/dev/null 2>&1; then
-            echo "::error::VSCE could not confirm publisher access. Check token validity, permissions and connectivity."
-            exit 1
-          fi
-          echo "Publisher access verified. Upload rights remain untested. No package uploaded."
+          cd "$RUNNER_TEMP/pat-check"
+          node --no-warnings <<'NODE'
+          const { WebApi, getBasicHandler } = require('azure-devops-node-api');
+          const roles = ['Owner', 'Contributor', 'Creator', 'Reader'];
+          const client = new WebApi('https://marketplace.visualstudio.com',
+            getBasicHandler('OAuth', process.env.VSCE_PAT), { allowRedirects: false });
+          let stage = 'authenticated identity';
+          async function check() {
+            const connection = await client.connect();
+            const id = connection?.authenticatedUser?.id?.toLowerCase();
+            if (!id || /^0{8}-/.test(id) || (connection.authorizedUser?.id &&
+                connection.authorizedUser.id.toLowerCase() !== id)) {
+              throw new Error();
+            }
+            stage = 'publisher role';
+            const api = await client.getSecurityRolesApi();
+            const assignments = await api.getRoleAssignments('gallery.publisher', 'salesforce');
+            const mine = assignments.filter(a => a.identity?.id?.toLowerCase() === id);
+            const matched = roles.filter(role => mine.some(a =>
+              [a.role?.name, a.role?.displayName].some(n => n?.toLowerCase() === role.toLowerCase())));
+            if (matched.length !== 1) throw new Error();
+            console.log('Publisher role: ' + matched[0] + '. Token scopes and uploads were not tested.');
+          }
+          check().catch(() => {
+            console.error('::error::Unable to confirm ' + stage + '. No data logged.');
+            process.exitCode = 1;
+          });
+          NODE
