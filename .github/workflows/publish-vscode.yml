@@ -1,250 +1,46 @@
+# Branch-only diagnostic. Do not merge this replacement into main.
 name: Publish to VS Code Marketplace
-
-# Final marketplace publish workflow. Triggered by workflow_dispatch from publish-on-merge.yml
-# after a release PR is merged and human-approved. This is the FOURTH and FINAL verification gate —
-# re-verifies SLSA attestation and marker SHA256 before calling vsce publish.
-
-run-name: ${{ inputs.verify-oidc && 'Verify OIDC only (vscode)' || github.event_name == 'repository_dispatch' && format('Preview {0}', github.event.client_payload.request) || github.workflow }}
+run-name: Verify PAT only (vscode)
 on:
-  repository_dispatch:
-    types: [commerce-preview-vscode]
   workflow_dispatch:
     inputs:
-      verify-oidc:
-        description: 'Verify OIDC only on main. Issues a temporary credential without publishing. Overrides tag and dry-run.'
+      verify-pat:
+        description: 'Verify access to the salesforce publisher without uploading'
         type: boolean
-        required: false
         default: false
-      tag:
-        description: 'Release tag to publish (e.g. v4.1.0). Leave empty to use the latest release.'
-        required: false
-        type: string
       dry-run:
-        description: 'Verify (provenance + marker) but do NOT publish to the marketplace.'
-        required: false
-        default: false
+        description: 'Must stay enabled for the read-only check'
         type: boolean
+        default: true
 
-# Both stores and both channels share one queue for the entire upload matrix.
-# Keep waiting runs when another publisher arrives.
-concurrency:
-  group: commerce-vibes-marketplace-publish
-  queue: max
-  cancel-in-progress: false
-
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  verify-oidc:
-    name: Verify trusted publishing without uploading
-    if: github.event_name == 'workflow_dispatch' && inputs.verify-oidc
+  verify-pat:
+    name: Verify Marketplace PAT access without uploading
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.verify-pat && inputs.dry-run &&
+      github.repository == 'forcedotcom/agentforce-commerce-vibes-public' &&
+      github.ref == 'refs/heads/afcv/verify-marketplace-pat'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     environment: publish
-    permissions:
-      contents: read
-      id-token: write
+    permissions: {}
     steps:
-      - name: Require the publisher repository and main branch
+      - name: Install VSCE before receiving the credential
+        run: npm install --prefix "$RUNNER_TEMP/pat-check" --ignore-scripts --no-audit --no-fund --no-save @vscode/vsce@4.1.1
+      - name: Check publisher access only
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PERSONAL_ACCESS_TOKEN }}
         run: |
-          test "$GITHUB_REPOSITORY" = forcedotcom/agentforce-commerce-vibes-public
-          test "$GITHUB_REF" = refs/heads/main
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          persist-credentials: false
-      - name: Exchange OIDC token and discard credential
-        run: python3 -IB .github/scripts/verify_oidc.py vscode
-
-  preview:
-    name: Publish verified Preview
-    if: >-
-      github.event_name == 'repository_dispatch' &&
-      github.repository == 'forcedotcom/agentforce-commerce-vibes-public' &&
-      github.ref == 'refs/heads/main' &&
-      github.event.sender.login == 'agentforce-vibes-release-publisher[bot]' &&
-      github.actor == 'agentforce-vibes-release-publisher[bot]' &&
-      github.run_attempt == 1
-    runs-on: ubuntu-latest
-    environment: publish
-    permissions:
-      contents: write # GitHub draft releases require push access
-      id-token: write
-    env:
-      TAG: ${{ github.event.client_payload.tag }}
-      HASHES: ${{ toJSON(github.event.client_payload.hashes) }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
-        with:
-          node-version: ${{ vars.NODE_VERSION || 'lts/*' }}
-      - name: Verify all Preview assets before any upload
-        id: gate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EXPECTED_STABLE: ${{ github.event.client_payload.stable }}
-          DRAFT_ID: ${{ github.event.client_payload.draft_id }}
-        run: bash .github/scripts/prepare-preview.sh
-      - name: Verify existing packages and list only missing targets
-        env:
-          STABLE: ${{ steps.gate.outputs.stable }}
-        run: python3 .github/scripts/check-registry.py vscode before "$STABLE" "$TAG"
-      - name: Publish verified Preview files using this workflow identity
-        env:
-          STABLE: ${{ steps.gate.outputs.stable }}
-        run: |
-          set -euo pipefail
-          while IFS= read -r file <&3; do
-            test "$(curl -fsS "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/latest" | jq -er .tag_name)" = "$STABLE"
-            if ! npx --yes @vscode/vsce publish --packagePath "$file" --pre-release --oidc; then
-              echo "::warning::Upload failed. Checking for an accepted Preview before continuing."
-              python3 .github/scripts/check-registry.py vscode reconcile "$STABLE" "$TAG" "$file"
-            fi
-          done 3< "$RUNNER_TEMP/pending"
-      - name: Confirm registry channels after publishing
-        env:
-          STABLE: ${{ steps.gate.outputs.stable }}
-        run: python3 .github/scripts/check-registry.py vscode after "$STABLE" "$TAG"
-
-  publish:
-    if: github.event_name == 'workflow_dispatch' && !inputs.verify-oidc
-    name: Publish VSIX to VS Code Marketplace (${{ matrix.target }})
-    runs-on: ubuntu-latest
-    environment: publish # Manual approval gate
-    permissions:
-      contents: read
-      # vsce exchanges this job's OIDC token for a Marketplace publishing token (--oidc below).
-      id-token: write
-    strategy:
-      matrix:
-        target: [darwin-arm64, darwin-x64, linux-arm64, linux-x64, win32-x64]
-      fail-fast: false
-      max-parallel: 1
-    outputs:
-      tag: ${{ steps.tag.outputs.tag }}
-      version: ${{ steps.tag.outputs.version }}
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      EXPECTED_MONOREPO: ${{ vars.EXPECTED_MONOREPO || 'SalesforceCommerceCloud/commerce-vibes-builder' }}
-      INPUT_TAG: ${{ github.event.inputs.tag }}
-      THIS_REPO: ${{ github.repository }}
-    steps:
-      # Checkout main to read committed release markers
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: main
-
-      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
-        with:
-          node-version: ${{ vars.NODE_VERSION || 'lts/*' }}
-
-      - name: Resolve release tag
-        id: tag
-        run: |
-          set -euo pipefail
-          if [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG=$(gh release list --repo "$THIS_REPO" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName')
-          fi
-          if [ -z "$TAG" ]; then
-            echo "::error::Could not resolve a release tag to publish"
+          if [[ -z "${VSCE_PAT:-}" ]]; then
+            echo "::error::Marketplace PAT is unavailable."
             exit 1
           fi
-          # Constrain tag shape
-          if ! echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
-            echo "::error::Refusing to publish unexpected tag '$TAG'"
+          # Suppress raw CLI errors and disable interactive login.
+          if ! "$RUNNER_TEMP/pat-check/node_modules/.bin/vsce" verify-pat salesforce </dev/null >/dev/null 2>&1; then
+            echo "::error::VSCE could not confirm publisher access. Check token validity, permissions and connectivity."
             exit 1
           fi
-          echo "Publishing tag: $TAG"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Download VSIX from release
-        id: download
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
-          VERSION: ${{ steps.tag.outputs.version }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          # Pattern matches: salesforce-commerce-vibes-darwin-arm64-0.3.0.vsix
-          gh release download "$TAG" \
-            --repo "$THIS_REPO" \
-            --pattern "*-${TARGET}-${VERSION}.vsix" \
-            --dir /tmp/vsix
-
-          # Find the downloaded VSIX
-          VSIX=$(find /tmp/vsix -name "*-${TARGET}-${VERSION}.vsix" | head -1)
-          if [ -z "$VSIX" ]; then
-            echo "::error::No VSIX found for target: $TARGET version: $VERSION on release $TAG"
-            exit 1
-          fi
-          echo "::notice::Downloaded VSIX for $TARGET: $(basename "$VSIX")"
-          echo "vsix=$VSIX" >> "$GITHUB_OUTPUT"
-
-      # Note: SLSA attestation verification is skipped here because:
-      # 1. Public repo GITHUB_TOKEN cannot access private repo attestations
-      # 2. SLSA attestation already verified in publish-on-merge.yml (when PR merged)
-      #
-      # We re-verify SHA-256 here as a final gate before publishing to marketplace.
-
-      - name: Verify VSIX SHA-256 against marker
-        env:
-          VERSION: ${{ steps.tag.outputs.version }}
-          TARGET: ${{ matrix.target }}
-          VSIX: ${{ steps.download.outputs.vsix }}
-        run: |
-          set -euo pipefail
-          MARKER="releases/${VERSION}.json"
-          if [ ! -f "$MARKER" ]; then
-            echo "::error::No committed marker $MARKER on main; refusing to publish"
-            exit 1
-          fi
-
-          EXPECTED_SHA=$(jq -r --arg p "$TARGET" '.vsixSha256Hashes[$p] // empty' "$MARKER")
-          if [ -z "$EXPECTED_SHA" ]; then
-            echo "::error::No SHA-256 for platform $TARGET in $MARKER"
-            exit 1
-          fi
-
-          ACTUAL_SHA=$(sha256sum "$VSIX" | awk '{print $1}')
-          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-            echo "::error::SHA-256 mismatch for $TARGET. expected=$EXPECTED_SHA actual=$ACTUAL_SHA"
-            exit 1
-          fi
-          echo "::notice::SHA-256 verified for $TARGET: $ACTUAL_SHA"
-
-      - name: Publish to VS Code Marketplace
-        env:
-          VSIX: ${{ steps.download.outputs.vsix }}
-          DRY_RUN: ${{ github.event.inputs.dry-run || 'false' }}
-        run: |
-          set -euo pipefail
-          if [ ! -f "$VSIX" ]; then
-            echo "::error::VSIX file not found at $VSIX"
-            exit 1
-          fi
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "::notice::DRY RUN — would vsce publish --packagePath $VSIX --oidc --skip-duplicate"
-            exit 0
-          fi
-
-          attempt=1
-          max_attempts=3
-          while true; do
-            echo "::notice::vsce publish attempt ${attempt}/${max_attempts} for ${{ matrix.target }}"
-            if npx @vscode/vsce publish --packagePath "$VSIX" --oidc --skip-duplicate; then
-              echo "::notice::Published ${{ matrix.target }} to VS Code Marketplace"
-              exit 0
-            fi
-            if [ "$attempt" -ge "$max_attempts" ]; then
-              echo "::error::vsce publish failed after ${max_attempts} attempts"
-              exit 1
-            fi
-            echo "::warning::vsce publish failed; waiting 60s before retry"
-            sleep 60
-            attempt=$((attempt + 1))
-          done
+          echo "Publisher access verified. Upload rights remain untested. No package uploaded."
